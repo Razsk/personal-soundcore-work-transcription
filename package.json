@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "license": "MIT",
   "description": "Playwright automation to sync raw audio recordings from the Soundcore Work Cloud Web Hub into local pipeline folders.",
   "scripts": {
     "login": "node scripts/sync_soundcore.mjs --login",

@@ -1,0 +1,46 @@
+# Dependencies, environments & models
+node_modules/
+.venv/
+.models/
+__pycache__/
+*.py[cod]
+
+# Secrets & local runtime state
+.env
+.env.*
+!.env.example
+.state/
+*.tmp
+*.log
+
+# Personal profiles, voiceprints & samples
+00_profiles/people.json
+00_profiles/people.json.*
+00_profiles/embeddings/*
+!00_profiles/embeddings/.gitkeep
+00_profiles/samples/*
+!00_profiles/samples/.gitkeep
+00_profiles/unidentified/*
+!00_profiles/unidentified/.gitkeep
+
+# Audio pipeline folders, transcripts & summaries
+01_inbox/*
+!01_inbox/.gitkeep
+02_to_process/*
+!02_to_process/.gitkeep
+03_processed/*
+!03_processed/.gitkeep
+04_transcripts/*
+!04_transcripts/.gitkeep
+05_outputs/*
+!05_outputs/.gitkeep
+
+# Catch-all for stray audio files anywhere
+*.ogg
+*.mp3
+*.wav
+*.m4a
+*.flac
+*.opus
+*.aac
+*.part

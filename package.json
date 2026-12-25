@@ -1,0 +1,24 @@
+{
+  "name": "anker-soundcore-work-sync",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Playwright automation to sync raw audio recordings from the Soundcore Work Cloud Web Hub into local pipeline folders.",
+  "scripts": {
+    "login": "node scripts/sync_soundcore.mjs --login",
+    "sync": "node scripts/sync_soundcore.mjs",
+    "sync:headed": "node scripts/sync_soundcore.mjs --headed",
+    "sync:dry-run": "node scripts/sync_soundcore.mjs --dry-run",
+    "sync:mp3": "node scripts/sync_soundcore.mjs --format mp3",
+    "sync:full": "node scripts/sync_soundcore.mjs --full",
+    "profiles:setup": ".venv\\Scripts\\python.exe scripts/speaker_profiles.py setup",
+    "profiles:ui": "node scripts/profiles_ui.mjs",
+    "transcribe": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/transcribe_agy.ps1",
+    "transcribe:inbox": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/transcribe_agy.ps1 -Inbox",
+    "transcribe:dry-run": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/transcribe_agy.ps1 -DryRun"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "playwright": "^1.66.1"
+  }
+}

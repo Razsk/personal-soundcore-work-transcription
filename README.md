@@ -66,14 +66,17 @@ Additional CLI flags supported directly by `node scripts/sync_soundcore.mjs`:
 
 ### 4. Scheduling unattended runs
 
-Use [scripts/install_schedule.ps1](scripts/install_schedule.ps1) to register a Windows Task Scheduler job under your regular user account (no administrator window needed). By default it runs every 60 minutes, hides the console window, skips overlapping runs, and logs timestamped output via [scripts/run_sync.ps1](scripts/run_sync.ps1) to `.state/sync.log`:
+Use [scripts/install_schedule.ps1](scripts/install_schedule.ps1) to register a Windows Task Scheduler job under your regular user account (no administrator window needed). By default it runs daily at 09:00, hides the console window, skips overlapping runs, logs timestamped output via [scripts/run_sync.ps1](scripts/run_sync.ps1) to `.state/sync.log`, and automatically transcribes any newly arrived recordings via [scripts/transcribe_agy.ps1](scripts/transcribe_agy.ps1) (pass `--no-transcribe` to `run_sync.ps1` to sync only):
 
 ```powershell
-# Register hourly sync (default)
+# Register daily sync at 09:00 (default)
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\install_schedule.ps1"
 
-# Register every 30 minutes and trigger an immediate run
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\install_schedule.ps1" -IntervalMinutes 30 -RunNow
+# Register daily at a custom time (e.g. 08:30) and trigger an immediate run
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\install_schedule.ps1" -DailyAt 08:30 -RunNow
+
+# Or use an interval in minutes instead of a daily time
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\install_schedule.ps1" -IntervalMinutes 60
 
 # Remove the scheduled task
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\install_schedule.ps1" -Uninstall

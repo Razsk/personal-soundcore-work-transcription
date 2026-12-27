@@ -141,7 +141,7 @@ def parse_aliases(raw: str | None) -> list[str]:
 
 
 def validate_safe_stem(stem: str) -> str:
-    if not stem or "/" in stem or "\\" in stem or ".." in stem:
+    if not stem or not stem.strip() or "/" in stem or "\\" in stem or ".." in stem:
         raise ValueError(f"Invalid recording stem: {stem!r}")
     return stem
 

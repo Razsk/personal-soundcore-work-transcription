@@ -1,7 +1,8 @@
 param(
     [string]$TaskName = 'SoundcoreWorkSync',
-    [ValidateRange(1, 525600)]
-    [int]$IntervalMinutes = 60,
+    [string]$DailyAt = '09:00',
+    [ValidateRange(0, 525600)]
+    [int]$IntervalMinutes = 0,
     [switch]$RunNow,
     [switch]$Uninstall
 )
@@ -32,11 +33,17 @@ $Action = New-ScheduledTaskAction `
     -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RunnerScript`"" `
     -WorkingDirectory $Root
 
-$Trigger = New-ScheduledTaskTrigger `
-    -Once `
-    -At (Get-Date).AddMinutes(2) `
-    -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes) `
-    -RepetitionDuration (New-TimeSpan -Days 3650)
+if ($IntervalMinutes -gt 0) {
+    $Trigger = New-ScheduledTaskTrigger `
+        -Once `
+        -At (Get-Date).AddMinutes(2) `
+        -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes) `
+        -RepetitionDuration (New-TimeSpan -Days 3650)
+    $ScheduleLabel = "every $IntervalMinutes minute(s)"
+} else {
+    $Trigger = New-ScheduledTaskTrigger -Daily -At $DailyAt
+    $ScheduleLabel = "daily at $DailyAt"
+}
 
 $Settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
@@ -50,7 +57,7 @@ Register-ScheduledTask `
     -Trigger $Trigger `
     -Settings $Settings `
     -RunLevel Limited `
-    -Description 'Syncs new Anker Soundcore Work cloud recordings into 01_inbox.' `
+    -Description 'Syncs new Anker Soundcore Work cloud recordings into 01_inbox and transcribes newly arrived files via Antigravity CLI.' `
     -Force | Out-Null
 
 if ($RunNow) {
@@ -58,6 +65,6 @@ if ($RunNow) {
     Write-Output "Started scheduled task '$TaskName'."
 }
 
-Write-Output "Registered scheduled task '$TaskName' (every $IntervalMinutes minute(s))."
+Write-Output "Registered scheduled task '$TaskName' ($ScheduleLabel)."
 Write-Output "Runner : $RunnerScript"
 Write-Output "Logs   : $LogPath"

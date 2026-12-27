@@ -16,7 +16,10 @@
     "profiles:ui": "node scripts/profiles_ui.mjs",
     "transcribe": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/transcribe_agy.ps1",
     "transcribe:inbox": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/transcribe_agy.ps1 -Inbox",
-    "transcribe:dry-run": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/transcribe_agy.ps1 -DryRun"
+    "transcribe:dry-run": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/transcribe_agy.ps1 -DryRun",
+    "test:node": "node --test tests/*.test.mjs",
+    "test:py": ".venv\\Scripts\\python.exe -m unittest discover -s tests -v",
+    "test": "node --test tests/*.test.mjs && .venv\\Scripts\\python.exe -m unittest discover -s tests -v"
   },
   "dependencies": {
     "dotenv": "^18.0.10",

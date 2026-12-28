@@ -10,12 +10,17 @@ __pycache__/
 .env.*
 !.env.example
 .state/
+client_secret*.json
+*google-tasks-credentials*.json
+*google-tasks-token*.json
 *.tmp
 *.log
 
 # Personal profiles, voiceprints & samples
 00_profiles/people.json
 00_profiles/people.json.*
+00_profiles/dictionary.json
+00_profiles/dictionary.json.*
 00_profiles/embeddings/*
 !00_profiles/embeddings/.gitkeep
 00_profiles/samples/*

@@ -6,7 +6,7 @@ Workspace for syncing, transcribing, and processing Anker Soundcore Work audio r
 
 | Folder | Purpose |
 | --- | --- |
-| `00_profiles/` | Editable people directory (`people.json`), enrolled voice samples (`samples/`), voiceprint embeddings (`embeddings/`), and preview clips for unknown speakers (`unidentified/`). |
+| `00_profiles/` | Editable people directory (`people.json`), custom transcription dictionary (`dictionary.json`), enrolled voice samples (`samples/`), voiceprint embeddings (`embeddings/`), and preview clips for unknown speakers (`unidentified/`). |
 | `01_inbox/` | Newly synced raw audio files landing from Soundcore Work. |
 | `02_to_process/` | Raw audio files queued and waiting to be transcribed or processed. |
 | `03_processed/` | Archive of raw audio files that have already been processed (to avoid re-processing). |
@@ -118,10 +118,43 @@ node scripts/profiles_ui.mjs
 
 Opens a local-only web app at `http://127.0.0.1:4321` where you can:
 - Add, edit, search, and delete friends, colleagues, family, or yourself in `00_profiles/people.json`
+- Manage a custom **Dictionary** (`00_profiles/dictionary.json`) of domain terms, acronyms, product names, and misheard-phrase replacements (used automatically during transcription and applicable retroactively to existing transcripts & summaries)
 - Browse transcripts, summaries, and assign or rename speakers
+- Select, edit, and export transcript **Action Items** directly to **Google Tasks**
 - Fix individual misattributed transcript lines
 
-### 3. Optional: Local `sherpa-onnx` Voiceprint Diarization
+### 3. Exporting Action Items to Google Tasks
+
+You can select and export `action_items` from any transcript to Google Tasks via either the **Local Web Dashboard** (`Review & Transcripts` → **Action Items → Google Tasks**) or the **CLI**.
+
+#### One-time Google Cloud OAuth setup
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/), create or select a project, and enable the **Google Tasks API** (**APIs & Services → Library**).
+2. Under **Google Auth Platform → Branding / Audience** (or **APIs & Services → OAuth consent screen**), configure an **External** app in **Testing** mode and add your own Google email under **Test users**.
+3. Under **Clients** (or **APIs & Services → Credentials**), create an **OAuth client ID** of type **Desktop app** *(Desktop app automatically allows local `127.0.0.1` loopback redirects on any port)*.
+4. Either save the downloaded JSON file to `.state/google-tasks-credentials.json` (git-ignored), or copy `client_id` and `client_secret` into `.env` as `GOOGLE_TASKS_CLIENT_ID` and `GOOGLE_TASKS_CLIENT_SECRET`.
+
+#### Connect & export
+
+```powershell
+npm run tasks:status   # Verify credentials & sign-in state
+npm run tasks:auth     # Sign in once via browser (stores refresh token in .state/google-tasks-token.json)
+npm run tasks:lists    # View your Google Task lists
+npm run tasks:export   # Interactive selector: pick recording, action items, and target list
+```
+
+> **Note:** In personal **Testing** mode, Google shows a *"Google hasn't verified this app"* screen during sign-in (click **Continue** / **Advanced → Go to ...**) and expires refresh tokens after 7 days—simply re-run `npm run tasks:auth` or click **Connect Google Tasks** in the Dashboard when prompted.
+
+Non-interactive CLI flags are also supported:
+
+```powershell
+node scripts/google_tasks.mjs export --recording "<stem>" --items 1,3,5 --list "My Tasks" --due 2026-12-31
+node scripts/google_tasks.mjs export --recording "<stem>" --all --dry-run
+```
+
+In the Dashboard (`Open Dashboard.cmd` / `npm run profiles:ui`), open any transcribed recording in **Review & Transcripts** to connect Google Tasks, check/uncheck or edit action items, pick a task list and optional due date, and click **Export Selected to Google Tasks**. Already-exported items are tracked locally in `.state/google-tasks-exports.json` and marked with an `Exported` badge.
+
+### 4. Optional: Local `sherpa-onnx` Voiceprint Diarization
 
 Local CPU speaker diarization (`sherpa-onnx` `pyannote` + WeSpeaker ResNet-34) is **disabled by default** to avoid CPU heat, but remains available on demand:
 

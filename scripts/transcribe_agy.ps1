@@ -101,6 +101,7 @@ Process the Soundcore Work audio recording '$relPath' (stem: '$stem') in CLOUD-O
 IMPORTANT CONSTRAINTS:
 - Do NOT run any shell or terminal commands (no PowerShell, no python, no speaker_profiles.py diarize, no file moves). The wrapper script will render the Markdown transcript and archive the audio automatically after you finish.
 - Read '00_profiles/people.json' first for known names, roles, companies, and aliases.
+- Also read '00_profiles/dictionary.json' (if it exists) for custom terminology, acronyms, product/company names, pronunciation hints, and canonical spellings to use in the transcript and summary.
 - Read the audio file '$relPath' natively using read_file with AudioOptions (read in consecutive 25-minute / 1500000 ms windows if longer than 25 minutes).
 - Transcribe verbatim in the spoken language(s) (Danish, English, or mixed — do not translate unless asked).
 - Identify speaker turns directly from the audio as SPEAKER_00, SPEAKER_01, etc. Match known people from 00_profiles/people.json when clear from context; otherwise label as Speaker 1, Speaker 2, etc. (set score and preview_clip to null).
@@ -128,9 +129,14 @@ When finished, print a brief 3-line summary (title, language, and output file pa
             continue
         }
 
-        # Render 04_transcripts/<stem>.md (pure JSON-to-Markdown, 0% ML CPU load)
+        # Apply custom dictionary & render 04_transcripts/<stem>.md (pure JSON-to-Markdown, 0% ML CPU load)
         $venvPython = Join-Path $Root '.venv\Scripts\python.exe'
         if (Test-Path $venvPython) {
+            $dictPath = Join-Path $Root '00_profiles\dictionary.json'
+            if (Test-Path $dictPath) {
+                Write-Log "Applying custom dictionary to $stem..."
+                & $venvPython (Join-Path $Root 'scripts\speaker_profiles.py') dictionary apply --recording $stem | Out-Null
+            }
             Write-Log "Rendering Markdown transcript for $stem..."
             & $venvPython (Join-Path $Root 'scripts\speaker_profiles.py') rebuild-transcript $stem | Out-Null
         }

@@ -12,6 +12,15 @@ import {
   sanitizeSegment,
   buildFilename,
 } from '../scripts/sync_soundcore.mjs';
+import {
+  parseSelectionInput,
+  formatDueRfc3339,
+  buildTaskPayload,
+  loadOAuthCredentials,
+  exportActionItems,
+  getExportHistory,
+  parseCliArgs as parseTasksCliArgs,
+} from '../scripts/google_tasks.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,10 +80,10 @@ test('buildFilename formats timestamp, title, short ID, and extension', () => {
   const name = buildFilename({
     recordedAtText: '2026-12-25 18:39:21',
     title: 'Design Review: API/CLI',
-    recordingId: 'SxCGbrFDkr3NgErjim5K',
+    recordingId: 'AbCdEf12GhIjKl34MnOp',
     format: 'ogg',
   });
-  assert.equal(name, '2026-12-25_18-39-21_Design_Review-_API-CLI_SxCGbrFD.ogg');
+  assert.equal(name, '2026-12-25_18-39-21_Design_Review-_API-CLI_AbCdEf12.ogg');
 });
 
 test('.gitignore blocks all sensitive personal data paths via git check-ignore', () => {
@@ -83,8 +92,16 @@ test('.gitignore blocks all sensitive personal data paths via git check-ignore',
     '.env.local',
     '.state/browser-profile/Cookies',
     '.state/sync-manifest.json',
+    '.state/google-tasks-credentials.json',
+    '.state/google-tasks-token.json',
+    '.state/google-tasks-exports.json',
+    'client_secret_123456.apps.googleusercontent.com.json',
+    'google-tasks-credentials.json',
+    'google-tasks-token.json',
     '00_profiles/people.json',
     '00_profiles/people.json.12345.tmp',
+    '00_profiles/dictionary.json',
+    '00_profiles/dictionary.json.12345.tmp',
     '00_profiles/embeddings/user.json',
     '00_profiles/samples/user/clip.wav',
     '00_profiles/unidentified/rec/SPEAKER_00.wav',
@@ -141,4 +158,136 @@ test('PowerShell scripts pass syntax validation and transcribe_agy.ps1 -DryRun e
     { cwd: PROJECT_ROOT, encoding: 'utf8' }
   );
   assert.match(dryRunOut, /Dry run complete|No audio recordings found/i);
+});
+
+test('profiles_ui.mjs passes syntax check and exposes dashboard Process and Dictionary controls', () => {
+  execFileSync(process.execPath, ['--check', 'scripts/profiles_ui.mjs'], {
+    cwd: PROJECT_ROOT,
+    stdio: 'pipe',
+  });
+  const src = fs.readFileSync(path.join(PROJECT_ROOT, 'scripts', 'profiles_ui.mjs'), 'utf8');
+  assert.match(src, /id="btnProcessQueue"/);
+  assert.match(src, /btn-process-rec/);
+  assert.match(src, /pathname === '\/api\/transcribe'/);
+  assert.match(src, /data-tab="dictionary"/);
+  assert.match(src, /id="addDictForm"/);
+  assert.match(src, /pathname === '\/api\/dictionary'/);
+  assert.match(src, /id="actionItemsCard"/);
+  assert.match(src, /id="btnExportGTasks"/);
+  assert.match(src, /pathname === '\/api\/google-tasks\/export'/);
+  assert.match(src, /pathname === '\/api\/recording\/action-items'/);
+});
+
+test('google_tasks.mjs selection parsing, due date formatting, and payload building', () => {
+  execFileSync(process.execPath, ['--check', 'scripts/google_tasks.mjs'], {
+    cwd: PROJECT_ROOT,
+    stdio: 'pipe',
+  });
+
+  assert.deepEqual(parseSelectionInput('all', 4), [0, 1, 2, 3]);
+  assert.deepEqual(parseSelectionInput('1, 3, 2-4', 5), [0, 1, 2, 3]);
+  assert.deepEqual(parseSelectionInput('', 5), []);
+  assert.throws(() => parseSelectionInput('6', 5), /out of range/i);
+  assert.throws(() => parseSelectionInput('4-2', 5), /Invalid range/i);
+
+  assert.equal(formatDueRfc3339('2026-12-31'), '2026-12-31T00:00:00.000Z');
+  assert.equal(formatDueRfc3339(''), undefined);
+  assert.throws(() => formatDueRfc3339('31-12-2026'), /Invalid due date/i);
+
+  const payload = buildTaskPayload('Update project roadmap', {
+    includeContext: true,
+    recordingTitle: 'Weekly Planning',
+    recordedAt: '2026-12-28 09:36:33',
+    recordingStem: 'demo_stem',
+    due: '2026-12-29',
+  });
+  assert.equal(payload.title, 'Update project roadmap');
+  assert.equal(payload.due, '2026-12-29T00:00:00.000Z');
+  assert.match(payload.notes, /Source: Weekly Planning/);
+  assert.match(payload.notes, /Recording ID: demo_stem/);
+
+  const noCtx = buildTaskPayload('Send weekly report', { includeContext: false });
+  assert.equal(noCtx.notes, undefined);
+
+  const cliOpts = parseTasksCliArgs(['export', '--recording', 'abc', '--items', '1,3', '--due', '2026-12-31', '--dry-run']);
+  assert.equal(cliOpts.command, 'export');
+  assert.equal(cliOpts.recording, 'abc');
+  assert.equal(cliOpts.items, '1,3');
+  assert.equal(cliOpts.due, '2026-12-31');
+  assert.equal(cliOpts.dryRun, true);
+});
+
+test('google_tasks.mjs credential loading and mocked export with history tracking', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(PROJECT_ROOT, '.state', 'test_gtasks_'));
+  try {
+    const credFile = path.join(tmpDir, 'creds.json');
+    fs.writeFileSync(
+      credFile,
+      JSON.stringify({ installed: { client_id: 'cid-file', client_secret: 'csec-file' } }),
+      'utf8'
+    );
+    const fromFile = loadOAuthCredentials({}, credFile);
+    assert.equal(fromFile.clientId, 'cid-file');
+    assert.equal(fromFile.clientSecret, 'csec-file');
+
+    const fromEnv = loadOAuthCredentials(
+      { GOOGLE_TASKS_CLIENT_ID: 'cid-env', GOOGLE_TASKS_CLIENT_SECRET: 'csec-env' },
+      path.join(tmpDir, 'missing.json')
+    );
+    assert.equal(fromEnv.clientId, 'cid-env');
+    assert.equal(fromEnv.source, '.env');
+
+    const exportsPath = path.join(tmpDir, 'exports.json');
+    const calls = [];
+    const mockFetch = async (url, init) => {
+      calls.push({ url, method: init.method, body: JSON.parse(init.body) });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: `task_${calls.length}`,
+          title: JSON.parse(init.body).title,
+          notes: JSON.parse(init.body).notes,
+          due: JSON.parse(init.body).due,
+          status: 'needsAction',
+        }),
+      };
+    };
+
+    const dry = await exportActionItems({
+      stem: 'rec_1',
+      items: ['Task A'],
+      dryRun: true,
+      exportsPath,
+      accessToken: 'tok',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(dry.dryRun, true);
+    assert.equal(calls.length, 0);
+    assert.equal(getExportHistory('rec_1', exportsPath).length, 0);
+
+    const live = await exportActionItems({
+      stem: 'rec_1',
+      items: [{ title: 'Update project roadmap', originalText: 'Update project roadmap' }, 'Send weekly report'],
+      taskListId: 'list_123',
+      taskListTitle: 'My Tasks',
+      due: '2026-12-30',
+      recordingTitle: 'Weekly Planning',
+      recordedAt: '2026-12-28 09:36:33',
+      exportsPath,
+      accessToken: 'tok',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(live.exportedCount, 2);
+    assert.equal(calls.length, 2);
+    assert.match(calls[0].url, /\/lists\/list_123\/tasks$/);
+    assert.equal(calls[0].body.title, 'Update project roadmap');
+    assert.equal(calls[0].body.due, '2026-12-30T00:00:00.000Z');
+
+    const history = getExportHistory('rec_1', exportsPath);
+    assert.equal(history.length, 2);
+    assert.equal(history[0].task_list_title, 'My Tasks');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

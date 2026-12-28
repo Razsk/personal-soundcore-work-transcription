@@ -17,6 +17,10 @@
     "transcribe": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/transcribe_agy.ps1",
     "transcribe:inbox": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/transcribe_agy.ps1 -Inbox",
     "transcribe:dry-run": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/transcribe_agy.ps1 -DryRun",
+    "tasks:auth": "node scripts/google_tasks.mjs auth",
+    "tasks:status": "node scripts/google_tasks.mjs status",
+    "tasks:lists": "node scripts/google_tasks.mjs lists",
+    "tasks:export": "node scripts/google_tasks.mjs export",
     "test:node": "node --test tests/*.test.mjs",
     "test:py": ".venv\\Scripts\\python.exe -m unittest discover -s tests -v",
     "test": "node --test tests/*.test.mjs && .venv\\Scripts\\python.exe -m unittest discover -s tests -v"

@@ -10,6 +10,7 @@ Use this workflow whenever asked to transcribe, summarize, or process Soundcore 
 ## Workspace Layout
 
 - `00_profiles/people.json` — Editable directory of people (`id`, `name`, `relationship`, `role`, `company`, `aliases`, `notes`, `samples`).
+- `00_profiles/dictionary.json` — Custom transcription dictionary (`id`, `term`, `category`, `aliases`, `pronunciation`, `notes`, `case_sensitive`) for domain terms, acronyms, product names, and misheard-phrase corrections.
 - `00_profiles/embeddings/<person_id>.json` — Normalized WeSpeaker voiceprint embeddings (managed by `scripts/speaker_profiles.py`).
 - `00_profiles/unidentified/<stem>/SPEAKER_XX.wav` — Extracted preview clips for confirming unknown speakers.
 - `01_inbox/` — Incoming raw audio from `scripts/sync_soundcore.mjs`.
@@ -29,8 +30,9 @@ Use this workflow whenever asked to transcribe, summarize, or process Soundcore 
    - Only run `diarize` if the user explicitly asks for local voiceprint diarization.
    - Instead, identify distinct speakers (`SPEAKER_00`, `SPEAKER_01`, ...) directly while listening to the audio in Step 4, setting `"score": null` and `"preview_clip": null` in `speakers`.
 
-3. **Load people context**
+3. **Load people & dictionary context**
    - Read `00_profiles/people.json` so you know exact names, roles, companies, relationships, and aliases (useful for spelling domain terms, identifying known speakers from context, and attributing names properly).
+   - Also read `00_profiles/dictionary.json` (if it exists) so you use exact canonical spellings for custom terms, acronyms, product/company names, and known misheard aliases.
 
 4. **Transcribe natively via `read_file`**
    - Read the raw audio file using `read_file` with `AudioOptions`.

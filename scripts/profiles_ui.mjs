@@ -1,9 +1,18 @@
+import 'dotenv/config';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  getAuthStatus as getGoogleTasksStatus,
+  authenticateInteractive as authenticateGoogleTasks,
+  clearStoredToken as clearGoogleTasksToken,
+  listTaskLists as listGoogleTaskLists,
+  exportActionItems as exportGoogleTasks,
+  getExportHistory as getGoogleTasksExportHistory,
+} from './google_tasks.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,8 +21,10 @@ const PROJECT_ROOT = path.resolve(__dirname, '..');
 const VENV_PYTHON = path.join(PROJECT_ROOT, '.venv', 'Scripts', 'python.exe');
 const SPEAKER_SCRIPT = path.join(PROJECT_ROOT, 'scripts', 'speaker_profiles.py');
 const SYNC_SCRIPT = path.join(PROJECT_ROOT, 'scripts', 'sync_soundcore.mjs');
+const TRANSCRIBE_SCRIPT = path.join(PROJECT_ROOT, 'scripts', 'transcribe_agy.ps1');
 const MANIFEST_PATH = path.join(PROJECT_ROOT, '.state', 'sync-manifest.json');
 const PEOPLE_JSON = path.join(PROJECT_ROOT, '00_profiles', 'people.json');
+const DICTIONARY_JSON = path.join(PROJECT_ROOT, '00_profiles', 'dictionary.json');
 const EMBEDDINGS_DIR = path.join(PROJECT_ROOT, '00_profiles', 'embeddings');
 const DIARIZATION_DIR = path.join(PROJECT_ROOT, '.state', 'diarization');
 const TRANSCRIPTS_DIR = path.join(PROJECT_ROOT, '04_transcripts');
@@ -43,6 +54,9 @@ const MIME_BY_EXT = {
 const AUDIO_EXTS = new Set(Object.keys(MIME_BY_EXT));
 
 let syncInProgress = false;
+let transcribeInProgress = false;
+let transcribingStem = null;
+let googleAuthInProgress = false;
 
 function parseCliArgs(argv) {
   let port = Number.parseInt(process.env.PROFILES_UI_PORT || '4321', 10);
@@ -188,6 +202,7 @@ function buildState() {
         tags: [],
         summary: '',
         key_topics: [],
+        action_items_count: 0,
         language: '',
         recorded_at: inferTimestampFromStem(stem),
         duration_sec: 0,
@@ -258,6 +273,9 @@ function buildState() {
       rec.tags = Array.isArray(t.tags) ? t.tags : [];
       rec.summary = t.summary || '';
       rec.key_topics = Array.isArray(t.key_topics) ? t.key_topics : [];
+      rec.action_items_count = Array.isArray(t.action_items)
+        ? t.action_items.filter((x) => String(x || '').trim()).length
+        : 0;
       rec.language = t.language || '';
       if (t.recorded_at) rec.recorded_at = t.recorded_at;
       if (t.duration_sec) rec.duration_sec = t.duration_sec;
@@ -343,14 +361,22 @@ function buildState() {
   });
 
   const manifest = readJsonSafe(MANIFEST_PATH, { lastSyncAt: null });
+  const dictDb = readJsonSafe(DICTIONARY_JSON, { version: 1, entries: [] });
+  const dictionary = (Array.isArray(dictDb?.entries) ? dictDb.entries : [])
+    .slice()
+    .sort((a, b) => String(a.term || '').localeCompare(String(b.term || '')));
 
   return {
     thresholds: peopleDb.thresholds || { auto_match: 0.62, suggest_match: 0.45 },
     pipeline,
     categories: Array.from(categorySet).sort((a, b) => a.localeCompare(b)),
     people,
+    dictionary,
     recordings,
     syncInProgress,
+    transcribeInProgress,
+    transcribingStem,
+    googleTasks: getGoogleTasksStatus(),
     lastSyncAt: manifest?.lastSyncAt || null,
   };
 }
@@ -777,6 +803,25 @@ const HTML_PAGE = `<!doctype html>
   .hidden { display: none !important; }
   .row-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
   .pill-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .action-item-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 0;
+    border-bottom: 1px solid #33415566;
+  }
+  .action-item-row:last-child { border-bottom: none; }
+  .action-item-row input[type="text"] { flex: 1; min-width: 180px; }
+  .gtasks-setup-box {
+    background: var(--chip-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 12px;
+  }
+  .gtasks-setup-box code { color: var(--accent); }
 </style>
 </head>
 <body>
@@ -785,8 +830,10 @@ const HTML_PAGE = `<!doctype html>
   <div class="stats">
     <span>People: <strong id="statPeople">0</strong></span>
     <span>Voiceprints: <strong id="statVoiceprints">0</strong></span>
+    <span>Dictionary: <strong id="statDictionary">0</strong></span>
     <span id="statLastSync" class="muted" style="font-size:12px;"></span>
     <button class="btn" id="btnSyncCloud">Sync Cloud Now</button>
+    <button class="btn" id="btnProcessQueue">Process Queue</button>
     <button class="btn secondary" id="btnRescore">Re-score Unknowns</button>
   </div>
 </header>
@@ -794,6 +841,7 @@ const HTML_PAGE = `<!doctype html>
   <button class="tab active" data-tab="overview">Recordings Overview</button>
   <button class="tab" data-tab="review">Review &amp; Transcripts</button>
   <button class="tab" data-tab="people">People Directory</button>
+  <button class="tab" data-tab="dictionary">Dictionary</button>
 </nav>
 
 <main>
@@ -861,6 +909,49 @@ const HTML_PAGE = `<!doctype html>
 
     <div id="peopleGrid" class="grid"></div>
   </section>
+
+  <section id="tab-dictionary" class="hidden">
+    <div class="card">
+      <h3 style="margin:0 0 6px;font-size:15px;">Add Custom Dictionary Term</h3>
+      <p class="muted" style="margin:0 0 12px;font-size:12px;">Terms saved here are loaded during transcription for accurate spelling and can also fix misheard phrases in existing transcripts &amp; summaries.</p>
+      <form id="addDictForm">
+        <div class="form-grid">
+          <div class="form-field"><label>Correct Term *</label><input name="term" required placeholder="e.g. Soundcore Work, Antigravity, GDPR"></div>
+          <div class="form-field"><label>Category</label>
+            <select name="category">
+              <option value="term">term</option>
+              <option value="acronym">acronym</option>
+              <option value="product">product</option>
+              <option value="company">company</option>
+              <option value="person">person</option>
+              <option value="place">place</option>
+              <option value="other">other</option>
+            </select>
+          </div>
+          <div class="form-field"><label>Misheard / Aliases (comma-separated)</label><input name="aliases" placeholder="e.g. sound core work, soundcore werk"></div>
+          <div class="form-field"><label>Pronunciation Hint (optional)</label><input name="pronunciation" placeholder="e.g. sound-kor"></div>
+        </div>
+        <div class="form-field" style="margin-bottom:10px;"><label>Notes / Context</label><input name="notes" placeholder="Context or definition to help transcription..."></div>
+        <div class="row-actions" style="margin-bottom:12px;">
+          <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+            <input type="checkbox" name="caseSensitive"> Case-sensitive matching
+          </label>
+          <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+            <input type="checkbox" name="applyNow"> Apply aliases to existing transcripts now
+          </label>
+        </div>
+        <button class="btn" type="submit">Add Term</button>
+      </form>
+    </div>
+
+    <div class="toolbar">
+      <input id="searchDictionary" placeholder="Search term, alias, pronunciation, notes..." style="min-width:260px;flex:1;">
+      <div id="dictFilters" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+      <button class="btn secondary" id="btnApplyDictAll">Apply Dictionary to All Transcripts</button>
+    </div>
+
+    <div id="dictionaryGrid" class="grid"></div>
+  </section>
 </main>
 
 <div id="editModal" class="modal-backdrop">
@@ -895,15 +986,56 @@ const HTML_PAGE = `<!doctype html>
   </div>
 </div>
 
+<div id="editDictModal" class="modal-backdrop">
+  <div class="modal">
+    <h3 style="margin:0 0 12px;font-size:16px;">Edit Dictionary Term</h3>
+    <form id="editDictForm">
+      <input type="hidden" name="id">
+      <div class="form-grid">
+        <div class="form-field"><label>Correct Term *</label><input name="term" required></div>
+        <div class="form-field"><label>Category</label>
+          <select name="category">
+            <option value="term">term</option>
+            <option value="acronym">acronym</option>
+            <option value="product">product</option>
+            <option value="company">company</option>
+            <option value="person">person</option>
+            <option value="place">place</option>
+            <option value="other">other</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-field" style="margin-bottom:10px;"><label>Misheard / Aliases (comma-separated)</label><input name="aliases"></div>
+      <div class="form-field" style="margin-bottom:10px;"><label>Pronunciation Hint</label><input name="pronunciation"></div>
+      <div class="form-field" style="margin-bottom:10px;"><label>Notes / Context</label><textarea name="notes" rows="2"></textarea></div>
+      <div class="row-actions" style="margin-bottom:14px;">
+        <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+          <input type="checkbox" name="caseSensitive"> Case-sensitive matching
+        </label>
+        <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+          <input type="checkbox" name="applyNow"> Apply aliases to existing transcripts now
+        </label>
+      </div>
+      <div class="row-actions" style="justify-content:flex-end;">
+        <button type="button" class="btn secondary" id="btnCancelEditDict">Cancel</button>
+        <button type="submit" class="btn">Save Changes</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div id="toast" class="toast"></div>
 
 <script>
 const state = {
-  data: { people: [], recordings: [], categories: [], pipeline: {}, thresholds: {} },
+  data: { people: [], dictionary: [], recordings: [], categories: [], pipeline: {}, thresholds: {}, googleTasks: {} },
   relFilter: 'all',
+  dictFilter: 'all',
   stageFilter: 'all',
   selectedStem: null,
   recordingDetail: null,
+  googleTaskLists: null,
+  selectedTaskListId: '',
 };
 
 function esc(str) {
@@ -995,15 +1127,23 @@ function switchTab(tab) {
   document.getElementById('tab-overview').classList.toggle('hidden', tab !== 'overview');
   document.getElementById('tab-review').classList.toggle('hidden', tab !== 'review');
   document.getElementById('tab-people').classList.toggle('hidden', tab !== 'people');
+  document.getElementById('tab-dictionary').classList.toggle('hidden', tab !== 'dictionary');
 }
 
 async function loadState() {
   state.data = await api('/api/state');
   document.getElementById('statPeople').textContent = state.data.people.length;
   document.getElementById('statVoiceprints').textContent = state.data.people.filter((p) => p.has_embedding).length;
+  document.getElementById('statDictionary').textContent = (state.data.dictionary || []).length;
   const syncBtn = document.getElementById('btnSyncCloud');
   syncBtn.disabled = Boolean(state.data.syncInProgress);
   syncBtn.textContent = state.data.syncInProgress ? 'Syncing...' : 'Sync Cloud Now';
+  const procBtn = document.getElementById('btnProcessQueue');
+  const queuedCount = state.data.pipeline?.to_process || 0;
+  procBtn.disabled = Boolean(state.data.transcribeInProgress) || queuedCount === 0;
+  procBtn.textContent = state.data.transcribeInProgress
+    ? 'Processing...'
+    : (queuedCount > 0 ? ('Process Queue (' + queuedCount + ')') : 'Process Queue');
   document.getElementById('statLastSync').textContent = state.data.lastSyncAt
     ? ('Last sync: ' + new Date(state.data.lastSyncAt).toLocaleString())
     : '';
@@ -1013,6 +1153,8 @@ async function loadState() {
   renderOverview();
   renderRelFilters();
   renderPeople();
+  renderDictFilters();
+  renderDictionary();
   renderRecordingsList();
   if (state.selectedStem) {
     await loadRecording(state.selectedStem, false);
@@ -1097,8 +1239,14 @@ function renderOverview() {
     const queueBtn = r.stage === 'inbox'
       ? '<button class="btn secondary btn-queue" data-stem="' + esc(r.stem) + '">Queue to Process</button>'
       : '';
+    const isThisProcessing = state.data.transcribeInProgress && state.data.transcribingStem === r.stem;
+    const processBtn = (r.stage === 'inbox' || r.stage === 'to_process')
+      ? '<button class="btn btn-process-rec" data-stem="' + esc(r.stem) + '"' +
+          (state.data.transcribeInProgress ? ' disabled' : '') + '>' +
+          (isThisProcessing ? 'Processing...' : 'Process Now') + '</button>'
+      : '';
     const openBtn = (r.has_diarization || r.has_transcript || r.has_summary || r.audio_rel)
-      ? '<button class="btn btn-open-rec" data-stem="' + esc(r.stem) + '">' + (r.has_transcript ? 'Open Review &amp; Transcript' : 'Inspect / Play') + '</button>'
+      ? '<button class="btn secondary btn-open-rec" data-stem="' + esc(r.stem) + '">' + (r.has_transcript ? 'Open Review &amp; Transcript' : 'Inspect / Play') + '</button>'
       : '';
 
     return '<div class="card overview-card">' +
@@ -1112,12 +1260,13 @@ function renderOverview() {
           (r.category ? '<span class="badge category">' + esc(r.category) + '</span>' : '') +
           (r.has_transcript ? '<span class="badge matched">Transcript</span>' : '') +
           (r.has_summary ? '<span class="badge matched">Summary</span>' : '') +
+          (r.action_items_count > 0 ? '<span class="badge suggested">' + r.action_items_count + ' action item' + (r.action_items_count === 1 ? '' : 's') + '</span>' : '') +
         '</div>' +
         (r.summary ? '<p style="font-size:13px;margin:8px 0;color:#cbd5e1;">' + esc(r.summary) + '</p>' : '') +
         (tagChips ? '<div class="pill-row">' + tagChips + '</div>' : '') +
         (speakerChips ? '<div class="pill-row">' + speakerChips + '</div>' : '') +
       '</div>' +
-      '<div class="row-actions">' + openBtn + queueBtn + '</div>' +
+      '<div class="row-actions">' + processBtn + openBtn + queueBtn + '</div>' +
     '</div>';
   }).join('');
 
@@ -1125,6 +1274,27 @@ function renderOverview() {
     btn.addEventListener('click', async () => {
       switchTab('review');
       await loadRecording(btn.dataset.stem, true);
+    });
+  });
+
+  grid.querySelectorAll('.btn-process-rec').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const stem = btn.dataset.stem;
+      btn.disabled = true;
+      btn.textContent = 'Processing...';
+      toast('Transcribing via Antigravity CLI (cloud-only)...');
+      try {
+        await api('/api/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ stem }),
+        });
+        toast('Processed recording: ' + stem);
+        await loadState();
+      } catch (err) {
+        toast(err.message, true);
+        await loadState();
+      }
     });
   });
 
@@ -1249,6 +1419,99 @@ function openEditModal(id) {
   document.getElementById('editModal').classList.add('open');
 }
 
+function renderDictFilters() {
+  const cats = ['all', 'term', 'acronym', 'product', 'company', 'person', 'place', 'other'];
+  const el = document.getElementById('dictFilters');
+  el.innerHTML = cats.map((c) =>
+    '<button class="chip ' + (state.dictFilter === c ? 'active' : '') + '" data-cat="' + c + '">' + c + '</button>'
+  ).join('');
+  el.querySelectorAll('.chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.dictFilter = btn.dataset.cat;
+      renderDictFilters();
+      renderDictionary();
+    });
+  });
+}
+
+function renderDictionary() {
+  const q = document.getElementById('searchDictionary').value.trim().toLowerCase();
+  const entries = (state.data.dictionary || []).filter((e) => {
+    if (state.dictFilter !== 'all' && e.category !== state.dictFilter) return false;
+    if (!q) return true;
+    const hay = [e.term, e.category, e.pronunciation, e.notes, ...(e.aliases || [])].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+
+  const grid = document.getElementById('dictionaryGrid');
+  if (entries.length === 0) {
+    grid.innerHTML = '<div class="card muted">No dictionary terms yet. Add domain terms, acronyms, product names, or commonly misheard phrases above.</div>';
+    return;
+  }
+
+  grid.innerHTML = entries.map((e) => {
+    const aliasTags = (e.aliases || []).map((a) => '<span class="tag">' + esc(a) + '</span>').join('');
+    const hasAliases = (e.aliases || []).length > 0;
+    return '<div class="card" data-did="' + esc(e.id) + '">' +
+      '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:6px;">' +
+        '<div style="font-weight:600;font-size:15px;">' + esc(e.term) + '</div>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+          '<span class="badge category">' + esc(e.category || 'term') + '</span>' +
+          (e.case_sensitive ? '<span class="badge suggested">Case-sensitive</span>' : '') +
+        '</div>' +
+      '</div>' +
+      (e.pronunciation ? '<div class="person-meta">Pronunciation: ' + esc(e.pronunciation) + '</div>' : '') +
+      (hasAliases ? '<div class="person-meta" style="margin-bottom:4px;">Replaces:</div><div class="pill-row">' + aliasTags + '</div>' : '') +
+      (e.notes ? '<div class="person-meta">' + esc(e.notes) + '</div>' : '') +
+      '<div class="row-actions">' +
+        '<button class="btn secondary btn-edit-dict" data-id="' + esc(e.id) + '">Edit</button>' +
+        (hasAliases ? '<button class="btn secondary btn-apply-dict" data-id="' + esc(e.id) + '" data-term="' + esc(e.term) + '">Apply to Transcripts</button>' : '') +
+        '<button class="btn danger btn-del-dict" data-id="' + esc(e.id) + '" data-term="' + esc(e.term) + '">Delete</button>' +
+      '</div>' +
+    '</div>';
+  }).join('');
+
+  grid.querySelectorAll('.btn-edit-dict').forEach((b) => b.addEventListener('click', () => openEditDictModal(b.dataset.id)));
+  grid.querySelectorAll('.btn-apply-dict').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      const res = await api('/api/dictionary', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'apply', id: b.dataset.id }),
+      });
+      toast('Applied "' + b.dataset.term + '": ' + res.replacements + ' replacement(s) across ' + res.updated + ' recording(s).');
+      await loadState();
+    } catch (err) { toast(err.message, true); }
+  }));
+  grid.querySelectorAll('.btn-del-dict').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Delete dictionary term "' + b.dataset.term + '"?')) return;
+    try {
+      await api('/api/dictionary', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'delete', id: b.dataset.id }),
+      });
+      toast('Deleted "' + b.dataset.term + '"');
+      await loadState();
+    } catch (err) { toast(err.message, true); }
+  }));
+}
+
+function openEditDictModal(id) {
+  const e = (state.data.dictionary || []).find((x) => x.id === id);
+  if (!e) return;
+  const f = document.getElementById('editDictForm');
+  f.id.value = e.id;
+  f.term.value = e.term || '';
+  f.category.value = e.category || 'term';
+  f.aliases.value = (e.aliases || []).join(', ');
+  f.pronunciation.value = e.pronunciation || '';
+  f.notes.value = e.notes || '';
+  f.caseSensitive.checked = Boolean(e.case_sensitive);
+  f.applyNow.checked = false;
+  document.getElementById('editDictModal').classList.add('open');
+}
+
 function renderRecordingsList() {
   const el = document.getElementById('recordingsList');
   if (state.data.recordings.length === 0) {
@@ -1269,11 +1532,40 @@ function renderRecordingsList() {
   el.querySelectorAll('.rec-item').forEach((item) => item.addEventListener('click', () => loadRecording(item.dataset.stem, true)));
 }
 
+async function ensureGoogleTaskLists(force = false) {
+  const gt = state.data.googleTasks || {};
+  if (!gt.authenticated) {
+    state.googleTaskLists = null;
+    return [];
+  }
+  if (!force && Array.isArray(state.googleTaskLists)) {
+    return state.googleTaskLists;
+  }
+  try {
+    const res = await api('/api/google-tasks/lists');
+    state.googleTaskLists = Array.isArray(res.lists) ? res.lists : [];
+    if (!state.selectedTaskListId && state.googleTaskLists.length > 0) {
+      const defName = (gt.defaultList || '').toLowerCase();
+      const match = defName
+        ? state.googleTaskLists.find((l) => l.id === gt.defaultList || l.title.toLowerCase() === defName)
+        : null;
+      state.selectedTaskListId = (match || state.googleTaskLists[0]).id;
+    }
+    return state.googleTaskLists;
+  } catch (err) {
+    toast('Could not load Google Task lists: ' + err.message, true);
+    return [];
+  }
+}
+
 async function loadRecording(stem, updateList) {
   state.selectedStem = stem;
   if (updateList) renderRecordingsList();
   try {
     state.recordingDetail = await api('/api/recording/' + encodeURIComponent(stem));
+    if (state.data.googleTasks?.authenticated && !Array.isArray(state.googleTaskLists)) {
+      await ensureGoogleTaskLists(false);
+    }
     renderRecordingDetail();
   } catch (err) {
     toast(err.message, true);
@@ -1312,6 +1604,83 @@ function renderRecordingDetail() {
         '<div class="form-field" style="margin-bottom:8px;"><label>Summary</label><textarea name="summary" rows="2">' + esc(trans.summary || '') + '</textarea></div>' +
         '<button class="btn" type="submit">Save Metadata</button>' +
       '</form>' +
+    '</div>';
+  }
+
+  if (trans) {
+    const actionItems = Array.isArray(trans.action_items) ? trans.action_items : [];
+    const exportedList = Array.isArray(detail.exportedTasks) ? detail.exportedTasks : [];
+    const exportedByText = new Map();
+    exportedList.forEach((ex) => {
+      if (ex && ex.item_text) exportedByText.set(ex.item_text, ex);
+    });
+    const gt = state.data.googleTasks || {};
+    const taskLists = Array.isArray(state.googleTaskLists) ? state.googleTaskLists : [];
+    const listOptions = taskLists.length > 0
+      ? taskLists.map((l) =>
+          '<option value="' + esc(l.id) + '" ' + (l.id === state.selectedTaskListId ? 'selected' : '') + '>' + esc(l.title) + '</option>'
+        ).join('')
+      : '<option value="@default">Default Task List</option>';
+
+    const statusBadge = gt.authenticated
+      ? '<span class="badge matched">Google Tasks Connected</span>'
+      : (gt.configured
+        ? '<span class="badge suggested">Not Signed In</span>'
+        : '<span class="badge unknown">Setup Required</span>');
+
+    const authButtons = gt.authenticated
+      ? '<button type="button" class="btn secondary" id="btnGTasksRefreshLists">Refresh Lists</button>' +
+        '<button type="button" class="btn danger" id="btnGTasksDisconnect">Disconnect</button>'
+      : '<button type="button" class="btn" id="btnGTasksConnect"' + (gt.configured ? '' : ' disabled') + '>Connect Google Tasks</button>';
+
+    const setupBox = !gt.configured
+      ? '<div class="gtasks-setup-box">' +
+          '<strong>One-time Google Tasks setup:</strong> Create a free Desktop OAuth 2.0 Client ID in Google Cloud Console (with Google Tasks API enabled), then either save the JSON to <code>.state/google-tasks-credentials.json</code> or set <code>GOOGLE_TASKS_CLIENT_ID</code> and <code>GOOGLE_TASKS_CLIENT_SECRET</code> in <code>.env</code> and restart the dashboard.' +
+        '</div>'
+      : '';
+
+    const itemsRows = actionItems.length > 0
+      ? actionItems.map((item, idx) => {
+          const ex = exportedByText.get(item);
+          const checked = ex ? '' : 'checked';
+          const exBadge = ex
+            ? '<span class="badge matched" title="Exported ' + esc(ex.exported_at || '') + '">Exported · ' + esc(ex.task_list_title || 'Tasks') + '</span>'
+            : '';
+          return '<div class="action-item-row" data-idx="' + idx + '">' +
+            '<input type="checkbox" class="gtask-check" data-idx="' + idx + '" ' + checked + '>' +
+            '<input type="text" class="gtask-title" data-idx="' + idx + '" data-orig="' + esc(item) + '" value="' + esc(item) + '">' +
+            exBadge +
+          '</div>';
+        }).join('')
+      : '<div class="muted" style="margin:6px 0;">No action items extracted for this recording yet. Add one below.</div>';
+
+    html += '<div class="card" id="actionItemsCard">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">' +
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<h3 style="margin:0;font-size:14px;color:var(--accent);">Action Items → Google Tasks</h3>' +
+          statusBadge +
+        '</div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;">' + authButtons + '</div>' +
+      '</div>' +
+      setupBox +
+      '<div id="actionItemsList">' + itemsRows + '</div>' +
+      '<div class="row-actions" style="margin-top:12px;">' +
+        '<input id="newActionItemInput" placeholder="Add a custom action item..." style="flex:1;min-width:200px;">' +
+        '<button type="button" class="btn secondary" id="btnAddActionItem">+ Add Item</button>' +
+      '</div>' +
+      (actionItems.length > 0
+        ? '<div class="row-actions" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">' +
+            '<button type="button" class="btn secondary" id="btnSelectAllTasks">Select All</button>' +
+            '<button type="button" class="btn secondary" id="btnSelectUnexportedTasks">Unexported Only</button>' +
+            '<button type="button" class="btn secondary" id="btnClearTasks">Clear</button>' +
+            '<select id="gtasksListSelect" title="Target Google Task List">' + listOptions + '</select>' +
+            '<input type="date" id="gtasksDueDate" title="Optional due date">' +
+            '<label style="display:flex;gap:6px;align-items:center;font-size:12px;color:var(--muted);">' +
+              '<input type="checkbox" id="gtasksIncludeContext" checked> Include recording context' +
+            '</label>' +
+            '<button type="button" class="btn" id="btnExportGTasks"' + (gt.authenticated ? '' : ' disabled') + '>Export Selected to Google Tasks</button>' +
+          '</div>'
+        : '') +
     '</div>';
   }
 
@@ -1417,6 +1786,145 @@ function renderRecordingDetail() {
     });
   }
 
+  const btnConnect = document.getElementById('btnGTasksConnect');
+  if (btnConnect) {
+    btnConnect.addEventListener('click', async () => {
+      btnConnect.disabled = true;
+      btnConnect.textContent = 'Waiting for Google sign-in...';
+      toast('Complete Google sign-in in the browser window that just opened.');
+      try {
+        await api('/api/google-tasks/auth', { method: 'POST' });
+        state.googleTaskLists = null;
+        toast('Google Tasks connected!');
+        await loadState();
+      } catch (err) {
+        toast(err.message, true);
+        await loadState();
+      }
+    });
+  }
+
+  const btnDisconnect = document.getElementById('btnGTasksDisconnect');
+  if (btnDisconnect) {
+    btnDisconnect.addEventListener('click', async () => {
+      try {
+        await api('/api/google-tasks/logout', { method: 'POST' });
+        state.googleTaskLists = null;
+        state.selectedTaskListId = '';
+        toast('Disconnected Google Tasks.');
+        await loadState();
+      } catch (err) { toast(err.message, true); }
+    });
+  }
+
+  const btnRefreshLists = document.getElementById('btnGTasksRefreshLists');
+  if (btnRefreshLists) {
+    btnRefreshLists.addEventListener('click', async () => {
+      await ensureGoogleTaskLists(true);
+      renderRecordingDetail();
+      toast('Refreshed Google Task lists.');
+    });
+  }
+
+  const listSel = document.getElementById('gtasksListSelect');
+  if (listSel) {
+    listSel.addEventListener('change', () => {
+      state.selectedTaskListId = listSel.value;
+    });
+  }
+
+  const btnSelectAll = document.getElementById('btnSelectAllTasks');
+  if (btnSelectAll) {
+    btnSelectAll.addEventListener('click', () => {
+      host.querySelectorAll('.gtask-check').forEach((cb) => { cb.checked = true; });
+    });
+  }
+  const btnSelectUnexported = document.getElementById('btnSelectUnexportedTasks');
+  if (btnSelectUnexported) {
+    btnSelectUnexported.addEventListener('click', () => {
+      const exportedSet = new Set((detail.exportedTasks || []).map((x) => x.item_text));
+      host.querySelectorAll('.action-item-row').forEach((row) => {
+        const cb = row.querySelector('.gtask-check');
+        const inp = row.querySelector('.gtask-title');
+        if (cb && inp) cb.checked = !exportedSet.has(inp.dataset.orig);
+      });
+    });
+  }
+  const btnClearTasks = document.getElementById('btnClearTasks');
+  if (btnClearTasks) {
+    btnClearTasks.addEventListener('click', () => {
+      host.querySelectorAll('.gtask-check').forEach((cb) => { cb.checked = false; });
+    });
+  }
+
+  const btnAddActionItem = document.getElementById('btnAddActionItem');
+  if (btnAddActionItem && trans) {
+    btnAddActionItem.addEventListener('click', async () => {
+      const inp = document.getElementById('newActionItemInput');
+      const text = inp ? inp.value.trim() : '';
+      if (!text) return;
+      const updated = [...(Array.isArray(trans.action_items) ? trans.action_items : []), text];
+      try {
+        await api('/api/recording/action-items', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ recording: detail.stem, actionItems: updated }),
+        });
+        toast('Added action item.');
+        await loadState();
+      } catch (err) { toast(err.message, true); }
+    });
+  }
+
+  const btnExportGTasks = document.getElementById('btnExportGTasks');
+  if (btnExportGTasks) {
+    btnExportGTasks.addEventListener('click', async () => {
+      const selected = [];
+      host.querySelectorAll('.action-item-row').forEach((row) => {
+        const cb = row.querySelector('.gtask-check');
+        const inp = row.querySelector('.gtask-title');
+        if (cb && cb.checked && inp && inp.value.trim()) {
+          selected.push({
+            title: inp.value.trim(),
+            originalText: inp.dataset.orig || inp.value.trim(),
+          });
+        }
+      });
+      if (selected.length === 0) {
+        toast('Select at least one action item to export.', true);
+        return;
+      }
+      const targetSel = document.getElementById('gtasksListSelect');
+      const taskListId = targetSel ? targetSel.value : '@default';
+      const taskListTitle = targetSel && targetSel.selectedOptions[0] ? targetSel.selectedOptions[0].textContent : '';
+      const due = document.getElementById('gtasksDueDate')?.value || '';
+      const includeContext = Boolean(document.getElementById('gtasksIncludeContext')?.checked);
+
+      btnExportGTasks.disabled = true;
+      btnExportGTasks.textContent = 'Exporting...';
+      try {
+        const res = await api('/api/google-tasks/export', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            recording: detail.stem,
+            items: selected,
+            taskListId,
+            taskListTitle,
+            due,
+            includeContext,
+          }),
+        });
+        toast('Exported ' + res.exportedCount + ' task(s) to Google Tasks (' + (res.taskListTitle || 'Tasks') + ').');
+        await loadRecording(detail.stem, false);
+      } catch (err) {
+        toast(err.message, true);
+        btnExportGTasks.disabled = false;
+        btnExportGTasks.textContent = 'Export Selected to Google Tasks';
+      }
+    });
+  }
+
   host.querySelectorAll('.spk-card').forEach((card) => {
     const spk = card.dataset.spk;
     const cur = speakers[spk] || {};
@@ -1488,6 +1996,75 @@ document.getElementById('filterStage').addEventListener('change', (e) => {
   renderOverview();
 });
 document.getElementById('searchPeople').addEventListener('input', renderPeople);
+document.getElementById('searchDictionary').addEventListener('input', renderDictionary);
+
+document.getElementById('addDictForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  try {
+    const payload = {
+      action: 'add',
+      term: f.term.value.trim(),
+      category: f.category.value,
+      aliases: f.aliases.value.trim(),
+      pronunciation: f.pronunciation.value.trim(),
+      notes: f.notes.value.trim(),
+      caseSensitive: f.caseSensitive.checked,
+      apply: f.applyNow.checked,
+    };
+    const res = await api('/api/dictionary', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    f.reset();
+    const extra = res.applied ? (' (' + res.applied.replacements + ' replacement(s) applied)') : '';
+    toast('Added "' + payload.term + '"' + extra);
+    await loadState();
+  } catch (err) { toast(err.message, true); }
+});
+
+document.getElementById('editDictForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  try {
+    const res = await api('/api/dictionary', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'update',
+        id: f.id.value,
+        term: f.term.value.trim(),
+        category: f.category.value,
+        aliases: f.aliases.value.trim(),
+        pronunciation: f.pronunciation.value.trim(),
+        notes: f.notes.value.trim(),
+        caseSensitive: f.caseSensitive.checked,
+        apply: f.applyNow.checked,
+      }),
+    });
+    document.getElementById('editDictModal').classList.remove('open');
+    const extra = res.applied ? (' (' + res.applied.replacements + ' replacement(s) applied)') : '';
+    toast('Updated dictionary term' + extra);
+    await loadState();
+  } catch (err) { toast(err.message, true); }
+});
+
+document.getElementById('btnCancelEditDict').addEventListener('click', () => {
+  document.getElementById('editDictModal').classList.remove('open');
+});
+
+document.getElementById('btnApplyDictAll').addEventListener('click', async () => {
+  try {
+    const res = await api('/api/dictionary', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'apply' }),
+    });
+    toast('Checked ' + res.checked + ' transcript(s): ' + res.replacements + ' replacement(s) in ' + res.updated + ' recording(s).');
+    await loadState();
+  } catch (err) { toast(err.message, true); }
+});
 
 document.getElementById('addPersonForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1562,6 +2139,25 @@ document.getElementById('btnSyncCloud').addEventListener('click', async () => {
   }
 });
 
+document.getElementById('btnProcessQueue').addEventListener('click', async () => {
+  const btn = document.getElementById('btnProcessQueue');
+  btn.disabled = true;
+  btn.textContent = 'Processing...';
+  toast('Processing queued recordings via Antigravity CLI...');
+  try {
+    const res = await api('/api/transcribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    toast('Processing complete: ' + res.completed + ' transcribed' + (res.failed ? (', ' + res.failed + ' failed') : '') + '.');
+    await loadState();
+  } catch (err) {
+    toast(err.message, true);
+    await loadState();
+  }
+});
+
 document.getElementById('btnRescore').addEventListener('click', async () => {
   try {
     const res = await api('/api/rescore', {
@@ -1619,6 +2215,7 @@ const server = http.createServer(async (req, res) => {
         diarization,
         transcript,
         summaryMarkdown,
+        exportedTasks: getGoogleTasksExportHistory(stem),
         audioRel: audioInfo ? audioInfo.rel : null,
         stage: audioInfo ? audioInfo.stage : null,
       });
@@ -1638,6 +2235,92 @@ const server = http.createServer(async (req, res) => {
       if (body.tags !== undefined) args.push('--tags', String(body.tags));
       if (body.summary !== undefined) args.push('--summary', String(body.summary));
       sendJson(res, 200, await runPython(args));
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/recording/action-items') {
+      const body = await readJsonBody(req);
+      const stem = String(body.recording || '').trim();
+      if (!isSafeStem(stem)) {
+        sendJson(res, 400, { error: 'Invalid recording stem.' });
+        return;
+      }
+      if (!Array.isArray(body.actionItems)) {
+        sendJson(res, 400, { error: 'actionItems must be an array of strings.' });
+        return;
+      }
+      const tPath = path.join(TRANSCRIPTS_DIR, `${stem}.transcript.json`);
+      const transcript = readJsonSafe(tPath, null);
+      if (!transcript) {
+        sendJson(res, 404, { error: 'Transcript not found.' });
+        return;
+      }
+      transcript.action_items = body.actionItems.map((x) => String(x || '').trim()).filter(Boolean);
+      const tmpPath = `${tPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(transcript, null, 2) + '\n', 'utf8');
+      fs.renameSync(tmpPath, tPath);
+      if (fs.existsSync(VENV_PYTHON)) {
+        await runPython(['rebuild-transcript', stem]).catch(() => {});
+      }
+      sendJson(res, 200, { ok: true, stem, action_items: transcript.action_items });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/google-tasks/status') {
+      sendJson(res, 200, getGoogleTasksStatus());
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/google-tasks/lists') {
+      const lists = await listGoogleTaskLists();
+      sendJson(res, 200, { lists });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/google-tasks/auth') {
+      if (googleAuthInProgress) {
+        sendJson(res, 409, { error: 'Google Tasks sign-in is already in progress.' });
+        return;
+      }
+      googleAuthInProgress = true;
+      try {
+        const result = await authenticateGoogleTasks();
+        sendJson(res, 200, result);
+      } finally {
+        googleAuthInProgress = false;
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/google-tasks/logout') {
+      const removed = clearGoogleTasksToken();
+      sendJson(res, 200, { ok: true, removed });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/google-tasks/export') {
+      const body = await readJsonBody(req);
+      const stem = String(body.recording || '').trim();
+      if (!isSafeStem(stem)) {
+        sendJson(res, 400, { error: 'Invalid recording stem.' });
+        return;
+      }
+      const transcript = readJsonSafe(path.join(TRANSCRIPTS_DIR, `${stem}.transcript.json`), null);
+      const result = await exportGoogleTasks({
+        stem,
+        items: body.items,
+        taskListId: body.taskListId || '@default',
+        taskListTitle: body.taskListTitle || '',
+        due: body.due || '',
+        includeContext: body.includeContext !== false,
+        recordingTitle: transcript?.title || stem,
+        recordedAt: transcript?.recorded_at || '',
+        dryRun: Boolean(body.dryRun),
+      });
+      sendJson(res, 200, {
+        ...result,
+        exportedTasks: getGoogleTasksExportHistory(stem),
+      });
       return;
     }
 
@@ -1714,6 +2397,40 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'POST' && pathname === '/api/dictionary') {
+      const body = await readJsonBody(req);
+      if (body.action === 'add') {
+        const args = ['dictionary', 'add', '--term', String(body.term || '')];
+        if (body.category) args.push('--category', String(body.category));
+        if (body.aliases) args.push('--aliases', String(body.aliases));
+        if (body.pronunciation) args.push('--pronunciation', String(body.pronunciation));
+        if (body.notes) args.push('--notes', String(body.notes));
+        if (body.caseSensitive) args.push('--case-sensitive');
+        if (body.apply) args.push('--apply');
+        sendJson(res, 200, await runPython(args));
+      } else if (body.action === 'update') {
+        const args = ['dictionary', 'update', String(body.id || '')];
+        if (body.term !== undefined) args.push('--term', String(body.term));
+        if (body.category !== undefined) args.push('--category', String(body.category));
+        if (body.aliases !== undefined) args.push('--aliases', String(body.aliases));
+        if (body.pronunciation !== undefined) args.push('--pronunciation', String(body.pronunciation));
+        if (body.notes !== undefined) args.push('--notes', String(body.notes));
+        if (body.caseSensitive !== undefined) args.push('--case-sensitive', body.caseSensitive ? 'true' : 'false');
+        if (body.apply) args.push('--apply');
+        sendJson(res, 200, await runPython(args));
+      } else if (body.action === 'delete') {
+        sendJson(res, 200, await runPython(['dictionary', 'delete', String(body.id || '')]));
+      } else if (body.action === 'apply') {
+        const args = ['dictionary', 'apply'];
+        if (body.recording) args.push('--recording', String(body.recording));
+        if (body.id) args.push('--entry', String(body.id));
+        sendJson(res, 200, await runPython(args));
+      } else {
+        sendJson(res, 400, { error: `Unknown dictionary action: ${body.action}` });
+      }
+      return;
+    }
+
     if (req.method === 'POST' && pathname === '/api/assign') {
       const body = await readJsonBody(req);
       const args = [
@@ -1778,6 +2495,83 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 200, result);
       } finally {
         syncInProgress = false;
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/transcribe') {
+      if (transcribeInProgress) {
+        sendJson(res, 409, { error: 'Transcription is already running.' });
+        return;
+      }
+      if (!fs.existsSync(TRANSCRIBE_SCRIPT)) {
+        sendJson(res, 500, { error: 'scripts/transcribe_agy.ps1 not found.' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const stem = body.stem ? String(body.stem).trim() : '';
+      const psArgs = [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        TRANSCRIBE_SCRIPT,
+      ];
+
+      if (stem) {
+        if (!isSafeStem(stem)) {
+          sendJson(res, 400, { error: 'Invalid recording stem.' });
+          return;
+        }
+        const found = findAudioInStages(stem);
+        if (!found) {
+          sendJson(res, 404, { error: `Audio file not found for "${stem}".` });
+          return;
+        }
+        let targetRel = found.rel;
+        if (found.stage === 'inbox') {
+          const srcPath = path.join(PROJECT_ROOT, found.rel);
+          const dstDir = path.join(PROJECT_ROOT, STAGE_DIRS.to_process);
+          fs.mkdirSync(dstDir, { recursive: true });
+          const dstPath = path.join(dstDir, found.filename);
+          fs.renameSync(srcPath, dstPath);
+          targetRel = `${STAGE_DIRS.to_process}/${found.filename}`;
+        }
+        psArgs.push('-File', targetRel);
+      }
+
+      transcribeInProgress = true;
+      transcribingStem = stem || null;
+      try {
+        const result = await new Promise((resolve, reject) => {
+          execFile(
+            'powershell.exe',
+            psArgs,
+            { cwd: PROJECT_ROOT, maxBuffer: 10 * 1024 * 1024, windowsHide: true, timeout: 1_800_000 },
+            (err, stdout, stderr) => {
+              const output = (stdout || '').trim();
+              if (err) {
+                reject(new Error((stderr || output || err.message).trim()));
+                return;
+              }
+              const batchMatch = output.match(/Transcription batch finished \(failed:\s*(\d+)\s*\/\s*(\d+)\)/);
+              const failed = batchMatch ? Number(batchMatch[1]) : 0;
+              const total = batchMatch ? Number(batchMatch[2]) : (stem ? 1 : 0);
+              resolve({
+                ok: true,
+                stem: stem || null,
+                total,
+                completed: Math.max(0, total - failed),
+                failed,
+                output,
+              });
+            }
+          );
+        });
+        sendJson(res, 200, result);
+      } finally {
+        transcribeInProgress = false;
+        transcribingStem = null;
       }
       return;
     }

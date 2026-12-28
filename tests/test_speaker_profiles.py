@@ -259,5 +259,145 @@ class TestTranscriptRenderingAndPropagation(unittest.TestCase):
                 self.assertIn("Alexander led the meeting.", summary_md.read_text(encoding="utf-8"))
 
 
+class TestCustomDictionary(unittest.TestCase):
+    def test_apply_dictionary_to_text_respects_boundaries_longest_match_and_case(self):
+        entries = [
+            {
+                "id": "soundcore-work",
+                "term": "Soundcore Work",
+                "aliases": ["sound core work"],
+                "case_sensitive": False,
+            },
+            {
+                "id": "soundcore",
+                "term": "Soundcore",
+                "aliases": ["sound core"],
+                "case_sensitive": False,
+            },
+            {
+                "id": "aarhus",
+                "term": "Aarhus",
+                "aliases": ["Århus"],
+                "case_sensitive": False,
+            },
+            {
+                "id": "api",
+                "term": "API",
+                "aliases": ["Api"],
+                "case_sensitive": True,
+            },
+        ]
+
+        text = "Vi brugte sound core work og sound core i århus med Api og api (århusianer)."
+        new_text, count = sp.apply_dictionary_to_text(text, entries)
+        self.assertEqual(
+            new_text,
+            "Vi brugte Soundcore Work og Soundcore i Aarhus med API og api (århusianer).",
+        )
+        self.assertEqual(count, 4)
+
+        # Idempotent on second run
+        again_text, again_count = sp.apply_dictionary_to_text(new_text, entries)
+        self.assertEqual(again_text, new_text)
+        self.assertEqual(again_count, 0)
+
+    def test_dictionary_crud_and_apply_to_transcripts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profiles = root / "00_profiles"
+            transcripts = root / "04_transcripts"
+            outputs = root / "05_outputs"
+            for d in (profiles, transcripts, outputs):
+                d.mkdir(parents=True, exist_ok=True)
+
+            people_json = profiles / "people.json"
+            people_json.write_text(
+                json.dumps({"version": 1, "thresholds": {"auto_match": 0.62, "suggest_match": 0.45}, "people": []}),
+                encoding="utf-8",
+            )
+            dict_json = profiles / "dictionary.json"
+
+            stem = "2026-12-27_10-00-00_demo"
+            t_json = transcripts / f"{stem}.transcript.json"
+            t_json.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "recording_stem": stem,
+                        "title": "sound core sync",
+                        "category": "Work Meeting",
+                        "tags": [],
+                        "summary": "Discussed sound core setup.",
+                        "key_topics": ["sound core"],
+                        "action_items": ["Test sound core"],
+                        "source_audio": f"03_processed/{stem}.ogg",
+                        "recorded_at": "2026-12-27 10:00:00",
+                        "duration_sec": 30.0,
+                        "language": "en",
+                        "speakers": {
+                            "SPEAKER_00": {"person_id": None, "name": "Speaker 1", "status": "unknown", "score": None}
+                        },
+                        "segments": [
+                            {"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00", "text": "We tested sound core today."}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            summary_md = outputs / f"{stem}.summary.md"
+            summary_md.write_text("# Summary\nWe tested sound core today.\n", encoding="utf-8")
+
+            with mock.patch.multiple(
+                sp,
+                PEOPLE_JSON=people_json,
+                DICTIONARY_JSON=dict_json,
+                TRANSCRIPTS_DIR=transcripts,
+                OUTPUTS_DIR=outputs,
+            ):
+                parser = sp.build_parser()
+
+                # Add
+                add_args = parser.parse_args([
+                    "dictionary", "add",
+                    "--term", "Soundcore",
+                    "--category", "product",
+                    "--aliases", "sound core, soundкор",
+                    "--pronunciation", "sound-kor",
+                    "--notes", "Anker brand",
+                    "--apply",
+                ])
+                add_res = sp.cmd_dictionary_add(add_args)
+                entry_id = add_res["entry"]["id"]
+                self.assertEqual(entry_id, "soundcore")
+                self.assertEqual(add_res["applied"]["updated"], 1)
+                self.assertGreaterEqual(add_res["applied"]["replacements"], 5)
+
+                # Verify transcript JSON, rendered MD, and summary MD were updated
+                updated_t = json.loads(t_json.read_text(encoding="utf-8"))
+                self.assertEqual(updated_t["title"], "Soundcore sync")
+                self.assertEqual(updated_t["segments"][0]["text"], "We tested Soundcore today.")
+                self.assertIn("We tested Soundcore today.", (transcripts / f"{stem}.md").read_text(encoding="utf-8"))
+                self.assertIn("We tested Soundcore today.", summary_md.read_text(encoding="utf-8"))
+
+                # List
+                list_res = sp.cmd_dictionary_list(parser.parse_args(["dictionary", "list"]))
+                self.assertEqual(list_res["count"], 1)
+
+                # Update
+                upd_args = parser.parse_args([
+                    "dictionary", "update", entry_id,
+                    "--notes", "Updated note",
+                    "--case-sensitive", "true",
+                ])
+                upd_res = sp.cmd_dictionary_update(upd_args)
+                self.assertEqual(upd_res["entry"]["notes"], "Updated note")
+                self.assertTrue(upd_res["entry"]["case_sensitive"])
+
+                # Delete
+                del_res = sp.cmd_dictionary_delete(parser.parse_args(["dictionary", "delete", entry_id]))
+                self.assertEqual(del_res["deleted"], entry_id)
+                self.assertEqual(sp.cmd_dictionary_list(parser.parse_args(["dictionary", "list"]))["count"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

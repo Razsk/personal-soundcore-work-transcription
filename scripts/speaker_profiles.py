@@ -32,6 +32,7 @@ EMB_MODEL_URL = (
 
 PROFILES_DIR = PROJECT_ROOT / "00_profiles"
 PEOPLE_JSON = PROFILES_DIR / "people.json"
+DICTIONARY_JSON = PROFILES_DIR / "dictionary.json"
 SAMPLES_DIR = PROFILES_DIR / "samples"
 EMBEDDINGS_DIR = PROFILES_DIR / "embeddings"
 UNIDENTIFIED_DIR = PROFILES_DIR / "unidentified"
@@ -41,6 +42,7 @@ OUTPUTS_DIR = PROJECT_ROOT / "05_outputs"
 
 SAMPLE_RATE = 16000
 VALID_RELATIONSHIPS = ("self", "colleague", "friend", "family", "other")
+VALID_DICT_CATEGORIES = ("term", "acronym", "product", "company", "person", "place", "other")
 
 
 def log_err(msg: str) -> None:
@@ -90,6 +92,49 @@ def load_people_db() -> dict:
 
 def save_people_db(db: dict) -> None:
     write_json_atomic(PEOPLE_JSON, db)
+
+
+def load_dictionary_db() -> dict:
+    if not DICTIONARY_JSON.exists():
+        return {"version": 1, "entries": []}
+    data = json.loads(DICTIONARY_JSON.read_text(encoding="utf-8"))
+    data.setdefault("version", 1)
+    data.setdefault("entries", [])
+    return data
+
+
+def save_dictionary_db(db: dict) -> None:
+    write_json_atomic(DICTIONARY_JSON, db)
+
+
+def unique_dict_id(db: dict, term: str) -> str:
+    base = slugify(term)
+    if base == "person":
+        base = "term"
+    existing = {e["id"] for e in db.get("entries", [])}
+    if base not in existing:
+        return base
+    n = 2
+    while f"{base}-{n}" in existing:
+        n += 1
+    return f"{base}-{n}"
+
+
+def find_dict_entry(db: dict, query: str) -> dict | None:
+    q = (query or "").strip().lower()
+    if not q:
+        return None
+    for e in db.get("entries", []):
+        if e["id"].lower() == q:
+            return e
+    for e in db.get("entries", []):
+        if e["term"].strip().lower() == q:
+            return e
+    for e in db.get("entries", []):
+        for alias in e.get("aliases", []):
+            if alias.strip().lower() == q:
+                return e
+    return None
 
 
 def slugify(name: str) -> str:
@@ -1256,6 +1301,245 @@ def cmd_update_meta(args) -> dict:
     }
 
 
+def apply_dictionary_to_text(text: str, entries: list[dict]) -> tuple[str, int]:
+    if not text or not entries:
+        return text, 0
+
+    # Collect (alias, canonical_term, case_sensitive) pairs and apply longest aliases first
+    rules: list[tuple[str, str, bool]] = []
+    for entry in entries:
+        term = (entry.get("term") or "").strip()
+        if not term:
+            continue
+        case_sensitive = bool(entry.get("case_sensitive", False))
+        for raw_alias in entry.get("aliases", []) or []:
+            alias = str(raw_alias).strip()
+            if not alias:
+                continue
+            if case_sensitive and alias == term:
+                continue
+            rules.append((alias, term, case_sensitive))
+
+    rules.sort(key=lambda r: len(r[0]), reverse=True)
+
+    result = text
+    total_replacements = 0
+    for alias, term, case_sensitive in rules:
+        flags = 0 if case_sensitive else re.IGNORECASE
+        pattern = re.compile(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", flags)
+
+        def _repl(match: re.Match) -> str:
+            nonlocal total_replacements
+            if match.group(0) != term:
+                total_replacements += 1
+            return term
+
+        result = pattern.sub(_repl, result)
+
+    return result, total_replacements
+
+
+def apply_dictionary_to_transcripts(
+    recording_stem: str | None = None,
+    entry_id: str | None = None,
+) -> dict:
+    db = load_dictionary_db()
+    entries = db.get("entries", [])
+    if entry_id:
+        entry_id = validate_safe_id(entry_id)
+        entries = [e for e in entries if e["id"] == entry_id]
+        if not entries:
+            raise ValueError(f"Dictionary entry not found: {entry_id}")
+
+    if not TRANSCRIPTS_DIR.exists():
+        return {"checked": 0, "updated": 0, "replacements": 0, "recordings": []}
+
+    if recording_stem:
+        stem = validate_safe_stem(recording_stem)
+        t_files = [TRANSCRIPTS_DIR / f"{stem}.transcript.json"]
+        t_files = [p for p in t_files if p.exists()]
+    else:
+        t_files = sorted(TRANSCRIPTS_DIR.glob("*.transcript.json"))
+
+    updated_recordings: list[str] = []
+    total_replacements = 0
+
+    for t_path in t_files:
+        stem = t_path.name[: -len(".transcript.json")]
+        data = json.loads(t_path.read_text(encoding="utf-8"))
+        file_replacements = 0
+
+        for field in ("title", "summary"):
+            val = data.get(field)
+            if isinstance(val, str) and val:
+                new_val, cnt = apply_dictionary_to_text(val, entries)
+                if cnt > 0 and new_val != val:
+                    data[field] = new_val
+                    file_replacements += cnt
+
+        for list_field in ("key_topics", "action_items"):
+            items = data.get(list_field)
+            if isinstance(items, list):
+                new_items = []
+                for item in items:
+                    if isinstance(item, str) and item:
+                        new_item, cnt = apply_dictionary_to_text(item, entries)
+                        if cnt > 0 and new_item != item:
+                            file_replacements += cnt
+                        new_items.append(new_item)
+                    else:
+                        new_items.append(item)
+                data[list_field] = new_items
+
+        for seg in data.get("segments", []):
+            txt = seg.get("text")
+            if isinstance(txt, str) and txt:
+                new_txt, cnt = apply_dictionary_to_text(txt, entries)
+                if cnt > 0 and new_txt != txt:
+                    seg["text"] = new_txt
+                    file_replacements += cnt
+
+        rec_changed = False
+        if file_replacements > 0:
+            write_json_atomic(t_path, data)
+            render_transcript_md(stem)
+            rec_changed = True
+
+        summary_path = OUTPUTS_DIR / f"{stem}.summary.md"
+        if summary_path.exists():
+            st = summary_path.read_text(encoding="utf-8")
+            new_st, scnt = apply_dictionary_to_text(st, entries)
+            if scnt > 0 and new_st != st:
+                write_text_atomic(summary_path, new_st)
+                file_replacements += scnt
+                rec_changed = True
+
+        if rec_changed:
+            updated_recordings.append(stem)
+            total_replacements += file_replacements
+
+    return {
+        "checked": len(t_files),
+        "updated": len(updated_recordings),
+        "replacements": total_replacements,
+        "recordings": updated_recordings,
+    }
+
+
+def _parse_bool_flag(val: str | bool | None) -> bool | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    low = str(val).strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean value: {val!r}")
+
+
+def cmd_dictionary_list(_args) -> dict:
+    db = load_dictionary_db()
+    entries = sorted(db.get("entries", []), key=lambda e: (e.get("term") or "").lower())
+    return {"entries": entries, "count": len(entries)}
+
+
+def cmd_dictionary_add(args) -> dict:
+    db = load_dictionary_db()
+    clean_term = (args.term or "").strip()
+    if not clean_term:
+        raise ValueError("Dictionary term cannot be empty.")
+    category = (args.category or "term").strip().lower()
+    if category not in VALID_DICT_CATEGORIES:
+        raise ValueError(
+            f"Invalid category {category!r}. Expected one of: {', '.join(VALID_DICT_CATEGORIES)}"
+        )
+    for existing in db.get("entries", []):
+        if existing.get("term", "").strip().lower() == clean_term.lower():
+            raise ValueError(f"Dictionary term already exists: {existing['term']!r} (id: {existing['id']})")
+
+    now = utc_now_iso()
+    entry = {
+        "id": unique_dict_id(db, clean_term),
+        "term": clean_term,
+        "category": category,
+        "aliases": parse_aliases(args.aliases),
+        "pronunciation": (args.pronunciation or "").strip(),
+        "notes": (args.notes or "").strip(),
+        "case_sensitive": bool(args.case_sensitive),
+        "created_at": now,
+        "updated_at": now,
+    }
+    db["entries"].append(entry)
+    save_dictionary_db(db)
+
+    applied = None
+    if getattr(args, "apply", False) and entry["aliases"]:
+        applied = apply_dictionary_to_transcripts(entry_id=entry["id"])
+
+    return {"entry": entry, "applied": applied}
+
+
+def cmd_dictionary_update(args) -> dict:
+    db = load_dictionary_db()
+    entry_id = validate_safe_id(args.entry_id)
+    entry = next((e for e in db.get("entries", []) if e["id"] == entry_id), None)
+    if entry is None:
+        raise ValueError(f"Dictionary entry not found: {entry_id}")
+
+    if args.term is not None:
+        clean_term = args.term.strip()
+        if not clean_term:
+            raise ValueError("Dictionary term cannot be empty.")
+        for other in db.get("entries", []):
+            if other["id"] != entry_id and other.get("term", "").strip().lower() == clean_term.lower():
+                raise ValueError(f"Another dictionary entry already uses term {other['term']!r}.")
+        entry["term"] = clean_term
+    if args.category is not None:
+        cat = args.category.strip().lower()
+        if cat not in VALID_DICT_CATEGORIES:
+            raise ValueError(
+                f"Invalid category {cat!r}. Expected one of: {', '.join(VALID_DICT_CATEGORIES)}"
+            )
+        entry["category"] = cat
+    if args.aliases is not None:
+        entry["aliases"] = parse_aliases(args.aliases)
+    if args.pronunciation is not None:
+        entry["pronunciation"] = args.pronunciation.strip()
+    if args.notes is not None:
+        entry["notes"] = args.notes.strip()
+    if args.case_sensitive is not None:
+        entry["case_sensitive"] = bool(_parse_bool_flag(args.case_sensitive))
+
+    entry["updated_at"] = utc_now_iso()
+    save_dictionary_db(db)
+
+    applied = None
+    if getattr(args, "apply", False) and entry.get("aliases"):
+        applied = apply_dictionary_to_transcripts(entry_id=entry["id"])
+
+    return {"entry": entry, "applied": applied}
+
+
+def cmd_dictionary_delete(args) -> dict:
+    db = load_dictionary_db()
+    entry_id = validate_safe_id(args.entry_id)
+    entry = next((e for e in db.get("entries", []) if e["id"] == entry_id), None)
+    if entry is None:
+        raise ValueError(f"Dictionary entry not found: {entry_id}")
+    db["entries"] = [e for e in db.get("entries", []) if e["id"] != entry_id]
+    save_dictionary_db(db)
+    return {"deleted": entry_id, "term": entry["term"]}
+
+
+def cmd_dictionary_apply(args) -> dict:
+    return apply_dictionary_to_transcripts(
+        recording_stem=getattr(args, "recording", None),
+        entry_id=getattr(args, "entry", None),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Local sherpa-onnx speaker diarization and voiceprint manager.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1343,6 +1627,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_meta.add_argument("--summary", default=None)
     p_meta.add_argument("--json", action="store_true")
 
+    p_dict = sub.add_parser("dictionary", help="Manage custom transcription dictionary and terminology.")
+    dsub = p_dict.add_subparsers(dest="dict_cmd", required=True)
+
+    p_dlist = dsub.add_parser("list")
+    p_dlist.add_argument("--json", action="store_true")
+
+    p_dadd = dsub.add_parser("add")
+    p_dadd.add_argument("--term", required=True)
+    p_dadd.add_argument("--category", default="term", choices=VALID_DICT_CATEGORIES)
+    p_dadd.add_argument("--aliases", default="")
+    p_dadd.add_argument("--pronunciation", default="")
+    p_dadd.add_argument("--notes", default="")
+    p_dadd.add_argument("--case-sensitive", action="store_true")
+    p_dadd.add_argument("--apply", action="store_true")
+    p_dadd.add_argument("--json", action="store_true")
+
+    p_dupd = dsub.add_parser("update")
+    p_dupd.add_argument("entry_id")
+    p_dupd.add_argument("--term", default=None)
+    p_dupd.add_argument("--category", default=None, choices=VALID_DICT_CATEGORIES)
+    p_dupd.add_argument("--aliases", default=None)
+    p_dupd.add_argument("--pronunciation", default=None)
+    p_dupd.add_argument("--notes", default=None)
+    p_dupd.add_argument("--case-sensitive", default=None)
+    p_dupd.add_argument("--apply", action="store_true")
+    p_dupd.add_argument("--json", action="store_true")
+
+    p_ddel = dsub.add_parser("delete")
+    p_ddel.add_argument("entry_id")
+    p_ddel.add_argument("--json", action="store_true")
+
+    p_dapply = dsub.add_parser("apply")
+    p_dapply.add_argument("--recording", default=None)
+    p_dapply.add_argument("--entry", default=None)
+    p_dapply.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -1378,6 +1698,19 @@ def main() -> int:
             out = cmd_rebuild_transcript(args)
         elif args.command == "update-meta":
             out = cmd_update_meta(args)
+        elif args.command == "dictionary":
+            if args.dict_cmd == "list":
+                out = cmd_dictionary_list(args)
+            elif args.dict_cmd == "add":
+                out = cmd_dictionary_add(args)
+            elif args.dict_cmd == "update":
+                out = cmd_dictionary_update(args)
+            elif args.dict_cmd == "delete":
+                out = cmd_dictionary_delete(args)
+            elif args.dict_cmd == "apply":
+                out = cmd_dictionary_apply(args)
+            else:
+                raise ValueError(f"Unknown dictionary subcommand: {args.dict_cmd}")
         else:
             raise ValueError(f"Unknown command: {args.command}")
 
